@@ -13,7 +13,7 @@ jobs:
     env:
       DATABASE_URL: postgresql://empathy:empathy@localhost:5432/empathy
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6  # v4 and v5 cannot fetch from a SHA-256 repo like this one
       - uses: astral-sh/setup-uv@v6
       - run: uv sync
       - run: uv run ruff check
