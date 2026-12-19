@@ -12,6 +12,7 @@ from datetime import UTC, datetime, timedelta
 from atproto import Client, DidInMemoryCache, IdResolver, verify_jwt
 from atproto.exceptions import InvalidTokenError
 from flask import Flask, jsonify, request
+from psycopg.errors import QueryCanceled
 
 from empathy.db import connect, pilot_over
 from empathy.ingest import FOLLOW, INSERT_FOLLOW, s
@@ -104,11 +105,14 @@ def following(conn, did: str, cursor: str | None, limit: int) -> dict:
     after = parse_cursor(cursor)
     ensure_follows(did)
     rows = conn.execute(
-        "SELECT p.uri, p.created_at FROM posts p "
-        "JOIN follows f ON f.dst_did = p.author_did AND f.src_did = %s "
-        + ("WHERE (p.created_at, p.uri) < (%s, %s) " if after else "")
-        + "ORDER BY p.created_at DESC, p.uri DESC LIMIT %s",
-        (did, *(after or ()), limit),
+        # Per followed account, by index. As a plain join the planner walks all recent posts
+        # newest first, which took 9+ minutes and starved ingest of disk (2026-12-19).
+        "SELECT p.uri, p.created_at FROM (SELECT DISTINCT dst_did FROM follows WHERE src_did = %s) f "
+        "CROSS JOIN LATERAL (SELECT uri, created_at FROM posts WHERE author_did = f.dst_did "
+        + ("AND (created_at, uri) < (%s, %s) " if after else "")
+        + "ORDER BY created_at DESC, uri DESC LIMIT %s) p "
+        "ORDER BY p.created_at DESC, p.uri DESC LIMIT %s",
+        (did, *(after or ()), limit, limit),
     ).fetchall()
     out = {"feed": [{"post": uri} for uri, _ in rows]}
     if len(rows) == limit:
@@ -200,6 +204,10 @@ def get_feed_skeleton():
     try:
         # shortcut: one connection per request, add psycopg_pool if request volume makes this show up
         with connect() as conn:
+            conn.execute("SET statement_timeout = '10s'")  # callers give up long before this
             return jsonify(feed(conn, did, request.args.get("cursor"), limit))
     except ValueError:
         return xrpc_error("InvalidRequest", "malformed cursor", 400)
+    except QueryCanceled:
+        log.warning("feed query timed out")
+        return xrpc_error("Timeout", "the feed is busy, try again", 503)

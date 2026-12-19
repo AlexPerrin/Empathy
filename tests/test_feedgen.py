@@ -72,6 +72,9 @@ def test_following_feed_pages_through_followed_posts(client, monkeypatch):
                 break
         assert seen == [f"at://{FRIEND}/app.bsky.feed.post/t{i}" for i in (0, 1, 3)]
         assert client.get(URL, query_string={"feed": FEED, "cursor": "garbage"}).status_code == 400
+        monkeypatch.setitem(feedgen.FEEDS, FEED, (lambda conn, *a: conn.execute(
+            "SET statement_timeout = 1; SELECT pg_sleep(1)"), True))
+        assert client.get(URL, query_string={"feed": FEED}).status_code == 503
     finally:
         with feedgen.connect() as conn:
             conn.execute("DELETE FROM posts WHERE uri LIKE 'at://did:plc:%%/app.bsky.feed.post/t_'")
