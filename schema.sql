@@ -63,20 +63,6 @@ CREATE TABLE IF NOT EXISTS user_cluster (
   PRIMARY KEY (run_id, did)
 );
 
--- Endorsements per post and cluster, summed once per hour by score.py so a refresh need not reread
--- 48 h of interactions. One partition per hour; endorsement_hours says which clustering run it used.
-CREATE TABLE IF NOT EXISTS endorsements (
-  hour       timestamptz NOT NULL,
-  uri        text NOT NULL,
-  cluster_id integer NOT NULL,
-  e          integer NOT NULL
-) PARTITION BY LIST (hour);
-
-CREATE TABLE IF NOT EXISTS endorsement_hours (
-  hour   timestamptz PRIMARY KEY,
-  run_id bigint NOT NULL
-);
-
 -- Labels (§2.5): current state from subscribeLabels; a negation deletes the row.
 CREATE TABLE IF NOT EXISTS labels (
   src_did text NOT NULL,
