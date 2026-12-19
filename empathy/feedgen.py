@@ -7,6 +7,7 @@ Prod: gunicorn -b 0.0.0.0:8000 empathy.feedgen:app   (behind HTTPS at FEEDGEN_HO
 import logging
 import os
 import threading
+import time
 from datetime import UTC, datetime, timedelta
 
 from atproto import Client, DidInMemoryCache, IdResolver, verify_jwt
@@ -158,6 +159,38 @@ FEED_URI = f"at://{PUBLISHER_DID}/app.bsky.feed.generator/"
 FEEDS = {FEED_URI + "following": (following, True),  # uri -> (feed, requires auth)
          FEED_URI + "bridging": (bridging, False),
          FEED_URI + "pilot": (pilot, False)}
+
+
+# --- warm-up ----------------------------------------------------------------------------------
+
+def warm() -> None:
+    """Do a participant's request ahead of time: cache every signing key, run both feeds once."""
+    with connect() as conn:
+        conn.execute("SET statement_timeout = '10s'")
+        dids = [d for (d,) in conn.execute("SELECT did FROM pilot_participants ORDER BY random()")]
+        conn.commit()  # hold no transaction open during the network lookups
+        for did in dids:
+            try:
+                _resolver.did.resolve_atproto_key(did)
+            except Exception:  # one unreachable identity must not leave the others cold
+                log.exception("could not cache the key of %s", did)
+        if dids:
+            following(conn, dids[0], None, 30)
+            bridging(conn, dids[0], None, 30)
+
+
+def serve() -> Flask:
+    """Gunicorn entry point. Bluesky hangs up within seconds, and on this memory-starved server an
+    idle worker's first signed-in request was slower than that (2026-12-19)."""
+    def loop():
+        while True:
+            try:
+                warm()
+            except Exception:
+                log.exception("warm-up failed")
+            time.sleep(30)
+    threading.Thread(target=loop, daemon=True).start()
+    return app
 
 
 # --- routes -----------------------------------------------------------------------------------

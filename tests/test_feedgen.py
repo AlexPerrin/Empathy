@@ -152,3 +152,28 @@ def test_pilot_serves_the_arm_and_logs_participants_only(client, monkeypatch):
             conn.execute("DELETE FROM follows WHERE uri = 'at://pilot/f/1'")
             conn.execute("DELETE FROM posts WHERE uri = %s", (friend_post,))
             conn.execute("DELETE FROM feed_candidates")
+
+
+@pytest.mark.skipif("DATABASE_URL" not in os.environ, reason="needs Postgres")
+def test_warm_up_caches_every_key_and_logs_no_view(monkeypatch):
+    looked_up = []
+
+    def resolve(did):
+        looked_up.append(did)
+        raise OSError("unreachable")
+
+    monkeypatch.setattr(feedgen._resolver.did, "resolve_atproto_key", resolve)
+    with feedgen.connect() as conn:
+        cols = "(did) VALUES (%s) ON CONFLICT DO NOTHING"
+        for did in (ME, FRIEND):
+            conn.execute(f"INSERT INTO follow_backfill {cols}", (did,))
+            conn.execute(f"INSERT INTO pilot_participants {cols}", (did,))
+        before = conn.execute("SELECT count(*) FROM feed_requests").fetchone()
+        conn.commit()
+        try:
+            feedgen.warm()
+            assert {ME, FRIEND} <= set(looked_up)
+            assert conn.execute("SELECT count(*) FROM feed_requests").fetchone() == before
+        finally:
+            conn.execute("DELETE FROM pilot_participants WHERE did IN (%s, %s)", (ME, FRIEND))
+            conn.commit()
