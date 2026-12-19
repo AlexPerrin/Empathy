@@ -2,6 +2,7 @@ import os
 from types import SimpleNamespace
 
 import pytest
+from atproto_oauth import OAuthCallbackResult
 from atproto_oauth.exceptions import OAuthError
 
 from empathy import pilot
@@ -22,7 +23,8 @@ class FakeOAuth:
         return "https://auth.example/authorize"
 
     def callback(self, params):
-        return SimpleNamespace(session=SimpleNamespace(did=ME, revoke=self.revoke), app_state=self.state)
+        # the real class, so a wrong field name fails here too
+        return OAuthCallbackResult(SimpleNamespace(did=ME, revoke=self.revoke), self.state)
 
     def revoke(self):
         self.revoked += 1

@@ -189,7 +189,7 @@ def callback():
     except OAuthError:
         log.warning("could not revoke a sign-in token; it expires by itself")
     # The sign-in must have started in this browser, or a link could sign you in as someone else.
-    if not expected or result.app_state != expected:
+    if not expected or result.state != expected:
         return back("Sign-in was cancelled or failed. Please try again.")
     session.clear()
     session["did"] = did
