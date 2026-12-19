@@ -1,10 +1,11 @@
 """Publish (or update) the feed records under the project account.
 
-Usage: BSKY_HANDLE=... BSKY_APP_PASSWORD=... FEEDGEN_HOSTNAME=... uv run python scripts/publish_feed.py
-Use an app password (Settings -> Privacy and security -> App passwords), never the main password.
+Usage: BSKY_HANDLE=... BSKY_APP_PASSWORD=... FEEDGEN_HOSTNAME=... uv run python scripts/publish_feed.py [feed ...]
+With no names it publishes every feed. Use an app password (Settings -> Privacy and security -> App passwords), never the main password.
 """
 
 import os
+import sys
 
 from atproto import Client, models
 
@@ -18,11 +19,16 @@ FEEDS = {  # rkey -> (display name <= 24 graphemes, description); rkeys must mat
               "For people taking part in the Empathy pilot. Anyone else sees the Bridging feed."),
 }
 
+names = sys.argv[1:] or list(FEEDS)
+if unknown := set(names) - set(FEEDS):
+    sys.exit(f"unknown feed: {', '.join(unknown)}")
+
 client = Client()
 client.login(os.environ["BSKY_HANDLE"], os.environ["BSKY_APP_PASSWORD"])
 print("Publisher DID (set FEEDGEN_PUBLISHER_DID to this):", client.me.did)
 
-for rkey, (name, description) in FEEDS.items():
+for rkey in names:
+    name, description = FEEDS[rkey]
     r = client.com.atproto.repo.put_record(models.ComAtprotoRepoPutRecord.Data(
         repo=client.me.did,
         collection=models.ids.AppBskyFeedGenerator,
