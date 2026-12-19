@@ -159,7 +159,8 @@ to it over HTTP.
   optionally trusted third-party labelers) so it can exclude witness posts from ranking.
 - Publish the labeling criteria (design: labeler criteria are published openly).
 - As built (milestone 5, code only; not deployed, no labeler account yet): Ozone and the
-  auto-labeler sit in Compose behind the `labeler` profile, Ozone in its own `ozone` schema. The
+  auto-labeler sit in Compose behind the `labeler` profile, Ozone with its own Postgres (on /mnt/tank on alex-server; the main database
+  stays on the SSD because it is limited by random reads). The
   auto-labeler (not the feedgen) consumes the label stream. The "lightweight check" is: reporter
   is the post's author and the reason starts with "witness"; anything else waits for a reviewer.
   Each report can label once, so a reviewer's removal sticks. The criteria are the label's

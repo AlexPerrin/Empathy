@@ -53,6 +53,20 @@ services:
       ingest: { condition: service_started }
     restart: unless-stopped
 
+  ozone-db:  # apart from the main database: it holds private reports
+    image: postgres:16
+    profiles: [labeler]
+    environment:
+      POSTGRES_USER: ozone
+      POSTGRES_PASSWORD: ${OZONE_DB_PASSWORD:-ozone}  # only read when the volume is first created
+      POSTGRES_DB: ozone
+    volumes: [ozonedb:/var/lib/postgresql/data]
+    healthcheck:
+      test: pg_isready -U ozone
+      interval: 2s
+      retries: 15
+    restart: unless-stopped
+
   # Off until the labeler account exists: set the OZONE_* values and COMPOSE_PROFILES=labeler in .env
   ozone:
     image: ghcr.io/bluesky-social/ozone:0.1
@@ -63,8 +77,7 @@ services:
       OZONE_ADMIN_DIDS: ${OZONE_SERVER_DID:-}
       OZONE_ADMIN_PASSWORD: ${OZONE_ADMIN_PASSWORD:-}
       OZONE_SIGNING_KEY_HEX: ${OZONE_SIGNING_KEY_HEX:-}
-      OZONE_DB_POSTGRES_URL: postgresql://empathy:${POSTGRES_PASSWORD:-empathy}@postgres:5432/empathy
-      OZONE_DB_POSTGRES_SCHEMA: ozone  # own schema, created by its migrations
+      OZONE_DB_POSTGRES_URL: postgresql://ozone:${OZONE_DB_PASSWORD:-ozone}@ozone-db:5432/ozone
       OZONE_DB_MIGRATE: 1
       OZONE_DID_PLC_URL: https://plc.directory
       OZONE_APPVIEW_URL: https://api.bsky.app
@@ -78,7 +91,7 @@ services:
       start_period: 60s
       retries: 12
     depends_on:
-      postgres: { condition: service_healthy }
+      ozone-db: { condition: service_healthy }
     restart: unless-stopped
 
   autolabeler:  # witness requests -> Ozone labels; Ozone label stream -> labels table
@@ -109,4 +122,5 @@ services:
     restart: unless-stopped
 
 volumes:
+  ozonedb:
   pgdata:
