@@ -177,3 +177,22 @@ def test_warm_up_caches_every_key_and_logs_no_view(monkeypatch):
         finally:
             conn.execute("DELETE FROM pilot_participants WHERE did IN (%s, %s)", (ME, FRIEND))
             conn.commit()
+
+
+@pytest.mark.skipif("DATABASE_URL" not in os.environ, reason="needs Postgres")
+def test_health_fails_when_ingest_stalls(client):
+    with feedgen.connect() as conn:
+        old = conn.execute("SELECT time_us FROM ingest_cursor").fetchone()
+        try:
+            for minutes, status in ((None, 503), (9, 200), (16, 503)):
+                conn.execute("DELETE FROM ingest_cursor")
+                if minutes:
+                    t = datetime.now(UTC) - timedelta(minutes=minutes)
+                    conn.execute("INSERT INTO ingest_cursor VALUES (1, %s)", (int(t.timestamp() * 1e6),))
+                conn.commit()
+                assert client.get("/health").status_code == status
+        finally:
+            conn.execute("DELETE FROM ingest_cursor")
+            if old:
+                conn.execute("INSERT INTO ingest_cursor VALUES (1, %s)", old)
+            conn.commit()

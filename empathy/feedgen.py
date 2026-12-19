@@ -28,6 +28,7 @@ SERVICE_DID = f"did:web:{HOSTNAME}"
 PUBLISHER_DID = os.environ["FEEDGEN_PUBLISHER_DID"]  # the project account that holds the feed records
 SKELETON = "app.bsky.feed.getFeedSkeleton"
 EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
+MAX_LAG_S = 15 * 60
 BACKFILL_MAX_PAGES = 100  # shortcut: caps backfill at 10k follows per user, raise if pilot users hit it
 
 _resolver = IdResolver(cache=DidInMemoryCache())
@@ -205,6 +206,16 @@ def index():
     body = (f"Empathy feed generator ({SERVICE_DID}).\n"
             f"This is an AT Protocol service; open its feeds in a Bluesky client.\n\nFeeds:\n{feeds}\n")
     return body, 200, {"Content-Type": "text/plain; charset=utf-8"}
+
+
+@app.get("/health")
+def health():
+    """For uptime monitoring: 503 when ingest has stalled. Scoring scans alone cause ~9 min of lag."""
+    with connect() as conn:
+        row = conn.execute("SELECT extract(epoch FROM now())::bigint - time_us / 1000000 "
+                           "FROM ingest_cursor").fetchone()
+    lag = row and row[0]
+    return jsonify(ingest_lag_s=lag), 503 if lag is None or lag > MAX_LAG_S else 200
 
 
 @app.get("/.well-known/did.json")
