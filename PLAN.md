@@ -229,6 +229,7 @@ The gate needs self-report, which Bluesky's app cannot collect. A small web app 
 - **Test accounts** (two or three): cover both arms, withdrawal, and an account that follows nobody.
   Their profiles say they are test accounts, and they do not like, reply to or follow strangers.
   Check Bluesky's rules on multiple accounts first.
+- **Ends** 2027-01-03 00:00 UTC (`PILOT_END` on the server); participant data is deleted 30 days later.
 - **Done when:** sign-in, consent, the weekly question, the witness label and withdrawal have each
   worked; `PILOT_END` has closed sign-up; both feeds stayed usable for two weeks, with failures noted.
 - No statistics: `empathy/metrics.py` hides arms under 10 people. Trial data is deleted 30 days after
