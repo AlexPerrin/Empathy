@@ -53,6 +53,9 @@ their language decided at their phase start.
 **Gate (from design):** bridging signals beat a chronological baseline on reciprocity and
 self-report in an opt-in pilot.
 
+**Status (2026-12-18):** the gate is open. The first run is a two-week trial with the project owner,
+possibly one friend, and a few test accounts (§2.9). It tests the system and cannot pass the gate.
+
 ### 2.1 Ingest (`empathy/ingest.py`)
 
 - Subscribe to Jetstream (plain JSON over websocket, `websockets` library) for `app.bsky.feed.post`, `app.bsky.feed.like`, `app.bsky.feed.repost`,
@@ -180,11 +183,11 @@ The gate needs self-report, which Bluesky's app cannot collect. A small web app 
   5-point scale), delivered by email-free web push or a DM from the project account linking to
   the app. Stored keyed by a per-pilot pseudonym, not DID.
 - Withdrawal deletes the participant row, pseudonym mapping and request logs.
-- As built (milestone 6, `empathy/pilot.py`, code only; not deployed): sign-in uses the SDK's OAuth
+- As built (milestone 6, `empathy/pilot.py`, deployed 2026-12-18): sign-in uses the SDK's OAuth
   client as a public client with the `atproto` scope. Tokens are revoked right after sign-in, so
   there are no OAuth sessions to store. One prompt per ISO week, shown in the app. The Pilot feed is
-  `pilot` in feedgen; the arm is a hash of the DID. Open before launch: reminders (push or DM),
-  review of the consent text.
+  `pilot` in feedgen; the arm is a hash of the DID. Consent text approved by the
+  project owner 2026-12-18. Open before a real study: reminders (push or DM).
   For the pre-registration: answers of people who withdraw can't be assigned to an arm afterwards.
 
 ### 2.7 Metrics and evaluation (`jobs/metrics.py`)
@@ -200,7 +203,7 @@ The gate needs self-report, which Bluesky's app cannot collect. A small web app 
   minimum pilot size and duration (power calculation once a baseline rate is known; working
   assumption 4 weeks, a few hundred participants).
 - Output only per-arm aggregates; no per-user scores leave the job.
-- As built (milestone 7, `empathy/metrics.py`, code only; not deployed): participants' interactions
+- As built (milestone 7, `empathy/metrics.py`, deployed 2026-12-18): participants' interactions
   are copied every 30 min in the jobs loop because raw ones expire after 72 h; author deletions and
   withdrawal remove the copies. `PILOT_END` closes sign-up and logging, and 30 days later everything
   about participants is deleted. Bluesky's app polls feeds with `limit=1`; those requests are not
@@ -215,8 +218,21 @@ The gate needs self-report, which Bluesky's app cannot collect. A small web app 
 4. Clustering job + bridging score v1; bridging feed published publicly.
 5. Ozone up, witness label declared, auto-labeler + feedgen label consumption.
 6. Pilot app with OAuth, consent and self-report; arm assignment in the Pilot feed.
-7. Metrics job; pre-registration written; pilot launched.
-8. Gate review.
+7. Metrics job; pre-registration drafted; two-week trial (§2.9).
+8. Real study: recruit, finish and register `PREREGISTRATION.md`, run it.
+9. Gate review.
+
+### 2.9 Two-week trial
+
+- **Real accounts** (owner, possibly a friend): read the Bridging and Chronological feeds directly and
+  note what feels good, dull or wrong. These notes are opinions, not outcome data.
+- **Test accounts** (two or three): cover both arms, withdrawal, and an account that follows nobody.
+  Their profiles say they are test accounts, and they do not like, reply to or follow strangers.
+  Check Bluesky's rules on multiple accounts first.
+- **Done when:** sign-in, consent, the weekly question, the witness label and withdrawal have each
+  worked; `PILOT_END` has closed sign-up; both feeds stayed usable for two weeks, with failures noted.
+- No statistics: `empathy/metrics.py` hides arms under 10 people. Trial data is deleted 30 days after
+  `PILOT_END` and never counts towards the real study.
 
 ---
 

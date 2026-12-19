@@ -1,5 +1,8 @@
 # Pre-registration: Empathy feed pilot (DRAFT, not registered)
 
+This describes a future study, not the two-week trial in `PLAN.md` §2.9. Nobody from that trial counts
+towards it, and the trial's data is deleted before it starts.
+
 Fix every item marked **[decide]** and register this before the first participant joins.
 
 ## Question
