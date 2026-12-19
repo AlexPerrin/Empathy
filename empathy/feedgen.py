@@ -1,0 +1,205 @@
+"""Feed generator (PLAN.md §2.4).
+
+Dev:  flask --app empathy.feedgen run
+Prod: gunicorn -b 0.0.0.0:8000 empathy.feedgen:app   (behind HTTPS at FEEDGEN_HOSTNAME)
+"""
+
+import logging
+import os
+import threading
+from datetime import UTC, datetime, timedelta
+
+from atproto import Client, DidInMemoryCache, IdResolver, verify_jwt
+from atproto.exceptions import InvalidTokenError
+from flask import Flask, jsonify, request
+
+from empathy.db import connect, pilot_over
+from empathy.ingest import FOLLOW, INSERT_FOLLOW, s
+from empathy.metrics import pilot_arm
+
+log = logging.getLogger("feedgen")
+# gunicorn configures only its own loggers; without this, feedgen's INFO lines are dropped
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
+
+HOSTNAME = os.environ["FEEDGEN_HOSTNAME"]  # public HTTPS hostname, e.g. feed.example.org
+SERVICE_DID = f"did:web:{HOSTNAME}"
+PUBLISHER_DID = os.environ["FEEDGEN_PUBLISHER_DID"]  # the project account that holds the feed records
+SKELETON = "app.bsky.feed.getFeedSkeleton"
+EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
+BACKFILL_MAX_PAGES = 100  # shortcut: caps backfill at 10k follows per user, raise if pilot users hit it
+
+_resolver = IdResolver(cache=DidInMemoryCache())
+app = Flask(__name__)
+
+
+class AuthError(Exception):
+    pass
+
+
+def requester_did() -> str:
+    header = request.headers.get("Authorization", "")
+    if not header.startswith("Bearer "):
+        raise AuthError("missing bearer token")
+    try:
+        # own_did checks aud, so tokens minted for other services are refused
+        payload = verify_jwt(header[7:].strip(), _resolver.did.resolve_atproto_key, own_did=SERVICE_DID)
+    except InvalidTokenError as e:
+        raise AuthError(f"invalid token: {e}") from e
+    if getattr(payload, "lxm", None) != SKELETON:
+        raise AuthError(f"token not bound to {SKELETON}")
+    return payload.iss
+
+
+def parse_cursor(cursor: str | None) -> tuple[datetime, str] | None:
+    if not cursor:
+        return None
+    us, uri = cursor.split("::", 1)  # ValueError on malformed input
+    return EPOCH + timedelta(microseconds=int(us)), uri
+
+
+def make_cursor(created_at: datetime, uri: str) -> str:
+    return f"{(created_at - EPOCH) // timedelta(microseconds=1)}::{uri}"
+
+
+# --- follow backfill: ingest only sees follows made after it started ---------------------------
+
+def ensure_follows(did: str) -> None:
+    with connect() as conn:
+        new = conn.execute("INSERT INTO follow_backfill (did) VALUES (%s) ON CONFLICT DO NOTHING "
+                           "RETURNING 1", (did,)).fetchone()
+    if new:
+        threading.Thread(target=backfill_follows, args=(did,), daemon=True).start()
+
+
+def backfill_follows(did: str) -> None:
+    """Copy a user's existing follow records from their PDS. First feed load is partial until done."""
+    try:
+        client = Client(_resolver.did.resolve(did).get_pds_endpoint())
+        cursor, n = None, 0
+        with connect() as conn:
+            for _ in range(BACKFILL_MAX_PAGES):
+                page = client.com.atproto.repo.list_records(
+                    {"repo": did, "collection": FOLLOW, "limit": 100, "cursor": cursor})
+                for r in page.records:
+                    try:
+                        conn.execute(INSERT_FOLLOW, (s(r.uri), did, s(r.value.subject), datetime.now(UTC)))
+                        n += 1
+                    except (AttributeError, ValueError):
+                        continue  # malformed record in their repo
+                cursor = page.cursor
+                if not cursor or not page.records:
+                    break
+            conn.execute("UPDATE follow_backfill SET done_at = now() WHERE did = %s", (did,))
+        log.info("backfilled %d follows for %s", n, did)
+    except Exception:
+        log.exception("follow backfill failed for %s; will retry on next request", did)
+        with connect() as conn:
+            conn.execute("DELETE FROM follow_backfill WHERE did = %s", (did,))
+
+
+# --- feeds ------------------------------------------------------------------------------------
+
+def following(conn, did: str, cursor: str | None, limit: int) -> dict:
+    """Chronological posts (last 48 h) from accounts `did` follows. Also the pilot's control arm."""
+    after = parse_cursor(cursor)
+    ensure_follows(did)
+    rows = conn.execute(
+        "SELECT p.uri, p.created_at FROM posts p "
+        "JOIN follows f ON f.dst_did = p.author_did AND f.src_did = %s "
+        + ("WHERE (p.created_at, p.uri) < (%s, %s) " if after else "")
+        + "ORDER BY p.created_at DESC, p.uri DESC LIMIT %s",
+        (did, *(after or ()), limit),
+    ).fetchall()
+    out = {"feed": [{"post": uri} for uri, _ in rows]}
+    if len(rows) == limit:
+        out["cursor"] = make_cursor(rows[-1][1], rows[-1][0])
+    return out
+
+
+def bridging(conn, did: str | None, cursor: str | None, limit: int) -> dict:
+    """Top posts by bridging score (precomputed by score.py). Public: the requester is unused."""
+    after = None
+    if cursor:
+        score, uri = cursor.split("::", 1)  # ValueError on malformed input
+        after = (float(score), uri)
+    rows = conn.execute(
+        "SELECT uri, score FROM feed_candidates "
+        + ("WHERE (score, uri) < (%s, %s) " if after else "")
+        + "ORDER BY score DESC, uri DESC LIMIT %s",
+        (*(after or ()), limit),
+    ).fetchall()
+    out = {"feed": [{"post": uri} for uri, _ in rows]}
+    if len(rows) == limit:
+        out["cursor"] = f"{rows[-1][1]!r}::{rows[-1][0]}"  # repr round-trips the float exactly
+    return out
+
+
+def pilot(conn, did: str | None, cursor: str | None, limit: int) -> dict:
+    """The participant's arm, logged. Anyone who has not consented gets bridging, unlogged."""
+    joined = did and conn.execute("SELECT 1 FROM pilot_participants WHERE did = %s", (did,)).fetchone()
+    if not joined or pilot_over():
+        return bridging(conn, did, cursor, limit)
+    arm = pilot_arm(did)
+    out = (bridging if arm == "bridging" else following)(conn, did, cursor, limit)
+    if limit == 1:  # Bluesky's app polling for new posts in the background: nothing is shown
+        return out
+    # SELECT, not VALUES: someone withdrawing at this moment must not be logged (or cause an error)
+    conn.execute("INSERT INTO feed_requests (did, arm, served_uris) "
+                 "SELECT did, %s, %s FROM pilot_participants WHERE did = %s",
+                 (arm, [p["post"] for p in out["feed"]], did))
+    return out
+
+
+FEED_URI = f"at://{PUBLISHER_DID}/app.bsky.feed.generator/"
+FEEDS = {FEED_URI + "following": (following, True),  # uri -> (feed, requires auth)
+         FEED_URI + "bridging": (bridging, False),
+         FEED_URI + "pilot": (pilot, False)}
+
+
+# --- routes -----------------------------------------------------------------------------------
+
+def xrpc_error(name: str, message: str, status: int):
+    return jsonify(error=name, message=message), status
+
+
+@app.get("/")
+def index():
+    feeds = "\n".join(f"  {uri}" for uri in FEEDS)
+    body = (f"Empathy feed generator ({SERVICE_DID}).\n"
+            f"This is an AT Protocol service; open its feeds in a Bluesky client.\n\nFeeds:\n{feeds}\n")
+    return body, 200, {"Content-Type": "text/plain; charset=utf-8"}
+
+
+@app.get("/.well-known/did.json")
+def did_document():
+    return jsonify({
+        "@context": ["https://www.w3.org/ns/did/v1"],
+        "id": SERVICE_DID,
+        "service": [{"id": "#bsky_fg", "type": "BskyFeedGenerator",
+                     "serviceEndpoint": f"https://{HOSTNAME}"}],
+    })
+
+
+@app.get("/xrpc/app.bsky.feed.describeFeedGenerator")
+def describe_feed_generator():
+    return jsonify(did=SERVICE_DID, feeds=[{"uri": uri} for uri in FEEDS])
+
+
+@app.get(f"/xrpc/{SKELETON}")
+def get_feed_skeleton():
+    if (entry := FEEDS.get(request.args.get("feed", ""))) is None:
+        return xrpc_error("UnknownFeed", "unknown feed", 400)
+    feed, needs_auth = entry
+    try:
+        did = requester_did()
+    except AuthError as e:
+        if needs_auth:
+            return xrpc_error("AuthenticationRequired", str(e), 401)
+        did = None
+    limit = max(1, min(request.args.get("limit", 50, type=int), 100))
+    try:
+        # shortcut: one connection per request, add psycopg_pool if request volume makes this show up
+        with connect() as conn:
+            return jsonify(feed(conn, did, request.args.get("cursor"), limit))
+    except ValueError:
+        return xrpc_error("InvalidRequest", "malformed cursor", 400)

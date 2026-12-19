@@ -1,0 +1,112 @@
+# Services are added as their milestones land (feedgen: 3, ozone + autolabeler: 5, pilot: 6).
+x-db-env: &db-env
+  DATABASE_URL: postgresql://empathy:${POSTGRES_PASSWORD:-empathy}@postgres:5432/empathy
+  PILOT_END: ${PILOT_END:-}  # participant data is deleted 30 days after this date
+
+services:
+  postgres:
+    image: postgres:16
+    # Stock defaults (128 MB cache) sent index lookups to disk. synchronous_commit=off is safe:
+    # rows and the ingest cursor commit together, so a crash only replays from Jetstream.
+    command: >
+      postgres -c shared_buffers=4GB -c effective_cache_size=12GB -c work_mem=64MB
+      -c maintenance_work_mem=512MB -c synchronous_commit=off -c max_wal_size=4GB
+    shm_size: 1gb  # parallel hash joins use /dev/shm; Docker's 64 MB default is too small
+    environment:
+      POSTGRES_USER: empathy
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-empathy}  # only read when the volume is first created
+      POSTGRES_DB: empathy
+    ports: ["127.0.0.1:5432:5432"]
+    volumes: [pgdata:/var/lib/postgresql/data]
+    healthcheck:
+      test: pg_isready -U empathy
+      interval: 2s
+      retries: 15
+    restart: unless-stopped
+
+  ingest:
+    build: .
+    command: sh -c "python -m empathy.db && python -m empathy.ingest"
+    environment: *db-env
+    depends_on:
+      postgres: { condition: service_healthy }
+    restart: unless-stopped
+
+  scorer:  # clustering every 24 h + bridging score refresh every 30 min
+    build: .
+    command: python -m empathy.score
+    environment: *db-env
+    depends_on:
+      ingest: { condition: service_started }
+    restart: unless-stopped
+
+  feedgen:
+    build: .
+    command: gunicorn -b 0.0.0.0:8000 --workers 2 --threads 4 --access-logfile - empathy.feedgen:app
+    environment:
+      <<: *db-env
+      FEEDGEN_HOSTNAME: ${FEEDGEN_HOSTNAME:-localhost}
+      FEEDGEN_PUBLISHER_DID: ${FEEDGEN_PUBLISHER_DID:-did:plc:unset}
+    # TLS terminates in front of this (Caddy/nginx on the VM); did:web requires https.
+    ports: ["127.0.0.1:8000:8000"]
+    depends_on:
+      ingest: { condition: service_started }
+    restart: unless-stopped
+
+  # Off until the labeler account exists: set the OZONE_* values and COMPOSE_PROFILES=labeler in .env
+  ozone:
+    image: ghcr.io/bluesky-social/ozone:0.1
+    profiles: [labeler]
+    environment:
+      OZONE_SERVER_DID: ${OZONE_SERVER_DID:-}
+      OZONE_PUBLIC_URL: https://${OZONE_HOSTNAME:-localhost}
+      OZONE_ADMIN_DIDS: ${OZONE_SERVER_DID:-}
+      OZONE_ADMIN_PASSWORD: ${OZONE_ADMIN_PASSWORD:-}
+      OZONE_SIGNING_KEY_HEX: ${OZONE_SIGNING_KEY_HEX:-}
+      OZONE_DB_POSTGRES_URL: postgresql://empathy:${POSTGRES_PASSWORD:-empathy}@postgres:5432/empathy
+      OZONE_DB_POSTGRES_SCHEMA: ozone  # own schema, created by its migrations
+      OZONE_DB_MIGRATE: 1
+      OZONE_DID_PLC_URL: https://plc.directory
+      OZONE_APPVIEW_URL: https://api.bsky.app
+      OZONE_APPVIEW_DID: did:web:api.bsky.app
+      LOG_ENABLED: 1
+    ports: ["127.0.0.1:3000:3000"]  # TLS terminates in front, as for feedgen
+    healthcheck:  # from Ozone's own compose file
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/xrpc/_health', { signal: AbortSignal.timeout(4000) }).then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
+      interval: 10s
+      timeout: 5s
+      start_period: 60s
+      retries: 12
+    depends_on:
+      postgres: { condition: service_healthy }
+    restart: unless-stopped
+
+  autolabeler:  # witness requests -> Ozone labels; Ozone label stream -> labels table
+    build: .
+    profiles: [labeler]
+    command: python -m empathy.autolabeler
+    environment:
+      <<: *db-env
+      OZONE_SERVER_DID: ${OZONE_SERVER_DID:-}
+      OZONE_ADMIN_PASSWORD: ${OZONE_ADMIN_PASSWORD:-}
+    depends_on:
+      ingest: { condition: service_started }  # applies the schema
+      ozone: { condition: service_healthy }
+    restart: unless-stopped
+
+  pilot:  # off until set up: PILOT_* values and the pilot profile in .env
+    build: .
+    profiles: [pilot]
+    command: gunicorn -b 0.0.0.0:8001 --workers 1 --threads 8 empathy.pilot:app  # no access log: the consent text lists what we record
+    environment:
+      <<: *db-env
+      PILOT_HOSTNAME: ${PILOT_HOSTNAME:-}
+      PILOT_SECRET_KEY: ${PILOT_SECRET_KEY:-}
+      FEEDGEN_PUBLISHER_DID: ${FEEDGEN_PUBLISHER_DID:-did:plc:unset}
+    ports: ["127.0.0.1:8001:8001"]  # TLS terminates in front, as for feedgen
+    depends_on:
+      ingest: { condition: service_started }  # applies the schema
+    restart: unless-stopped
+
+volumes:
+  pgdata:
