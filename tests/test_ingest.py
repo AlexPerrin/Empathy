@@ -126,3 +126,34 @@ def test_flush_keeps_order_and_saves_cursor():
             conn.execute("DELETE FROM ingest_cursor" if not old else
                          "UPDATE ingest_cursor SET time_us = %s", () if not old else (old,))
             conn.commit()
+
+
+@pytest.mark.skipif("DATABASE_URL" not in os.environ, reason="needs Postgres")
+def test_reconnects_even_if_closing_the_dead_connection_hangs(monkeypatch):
+    import threading
+
+    from empathy import ingest
+
+    class DeadConnection:
+        def recv(self, timeout):
+            raise TimeoutError
+
+        def close(self):
+            threading.Event().wait()
+
+    attempts = []
+
+    def fake_connect(*args, **kwargs):
+        attempts.append(1)
+        if len(attempts) == 3:
+            raise KeyboardInterrupt  # how the test leaves the endless loop
+        return DeadConnection()
+
+    with connect() as conn:
+        apply_schema(conn)
+    monkeypatch.setattr(ingest, "ws_connect", fake_connect)
+    monkeypatch.setattr(ingest, "gc_loop", lambda: None)
+    monkeypatch.setattr(ingest.time, "sleep", lambda s: None)
+    with pytest.raises(KeyboardInterrupt):
+        ingest.run()
+    assert len(attempts) == 3

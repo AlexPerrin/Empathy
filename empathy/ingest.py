@@ -183,10 +183,15 @@ def run() -> None:
         try:
             # max_queue: keep reading the socket while a flush waits on disk; at the default (16)
             # reads stall and Jetstream drops us as a slow consumer. ~1 KB/msg -> ~16 MB buffer.
-            with ws_connect(f"{JETSTREAM}?{urlencode(params)}", max_size=2**22,
-                            ping_interval=None, max_queue=16384) as ws:
+            ws = ws_connect(f"{JETSTREAM}?{urlencode(params)}", max_size=2**22,
+                            ping_interval=None, max_queue=16384)
+            try:
                 log.info("connected to %s, cursor=%s", JETSTREAM, row and row[0])
                 consume(conn, ws)
+            finally:
+                # Not "with": on a silently dead connection close() can wait forever for its
+                # reader thread, which left ingest stuck (2026-12-19). Nothing needs it to finish.
+                threading.Thread(target=ws.close, daemon=True).start()
         except (OSError, ConnectionClosed, InvalidHandshake) as err:
             # Public Jetstream drops replaying clients every ~15-60 s regardless of read speed
             # (a bare reader at 20k msgs/s gets cut too), so reconnect fast; the cursor loses nothing.
